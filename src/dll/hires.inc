@@ -1,26 +1,30 @@
 /* ------------------------------------------------------------ 12 ドット表示（dk_jp.c から #include する）
- * DOSBox が 2 倍に拡大した画面（640x400）に、日本語の字を東雲 12 ドットで描き直す。
+ * DOSBox が 2 倍以上に拡大した画面に、日本語の字を東雲 12 ドットで描き直す。
  *  - ゲームの画面には今までどおり美咲 8 ドットの字を描き（字の並びや幅は変えない）、描いた位置と字を覚えておく
  *  - 1 コマごと（GFX_EndUpdate の直前）に、覚えた位置に同じ形の字がまだあるかを、拡大前の画面
  *    （DOSBox の scalerSourceCache。色の番号）で確かめる。あれば 8 ドットの字の点を周りの地の色で消し、
  *    12 ドットの字を同じ色で描く
  *  - 拡大は毎コマ全部やり直させる（render.scale.clearCache）。前のコマで描いた字が残らないように
- *  - 拡大後の画面は読まない。色は render.pal.lut（番号 → 出力の値）で決める
- * 拡大が normal2x（8 ビット → 32 ビット）で縦 400 ドットのときだけ働く。ほかの設定では 8 ドットの字のまま */
+ *  - 字の大きさ: 2 倍では 12 ドットをそのまま、3 倍では 12 ドットの点を 2x2 にして描く（8 ドットの枠 = 出力で 16 / 24 ドット）
+ *  - 縦横比の補正（aspect=true で出力の行を足す方式）は Scaler_Aspect（拡大前の 1 行が出力の何行か）で位置を合わせる
+ *  - 消し方: normal はそのまま地の色、なめらかにする拡大（advmame / hq / sai など）は周りの点も元の色で塗り直す、
+ *    走査線の模様がある拡大（tv / rgb / scan）は近くの地の点の出力をそのまま写す
+ * 拡大前が 8 ビット、出力が 32 ビット、拡大が 2 倍以上のときだけ働く。ほかの設定では 8 ドットの字のまま */
 #define SW 320
 #define SH 200
 #define NREC 4
 /* Steam 版 Drakkhen の DOSBox（SVN 2015-09） */
 #define A_GSTART 0x53ee10u          /* GFX_StartUpdate(Bit8u *&pixels, Bitu &pitch) */
 #define A_GEND 0x53f680u            /* GFX_EndUpdate(const Bit16u *changedLines) */
+#define A_SIZE 0x1d8ddecu           /* render.scale.size（拡大の倍率） */
 #define A_INMODE 0x1d8ddf0u         /* render.scale.inMode（0 = 8 ビット） */
+#define A_OUTMODE 0x1d8ddf4u        /* render.scale.outMode（3 = 32 ビット） */
+#define A_OP 0x1d8ddf8u             /* render.scale.op（0 normal, 1 advmame, 2 advinterp, 3 hq, 4 2xsai, 5 super2xsai, 6 supereagle, 7 tv, 8 rgb, 9 scan） */
 #define A_CLRCACHE 0x1d8ddfcu       /* render.scale.clearCache */
-#define A_LINEHANDLER 0x1d8de00u    /* render.scale.lineHandler（拡大の関数） */
 #define A_CACHEPITCH 0x1d8de1cu     /* render.scale.cachePitch */
-#define A_SRCCACHE 0x1da5878u       /* scalerSourceCache */
 #define A_LUT 0x1d8e230u            /* render.pal.lut.b32 */
-#define A_N2X_L 0x4d0330u           /* Normal2x 8→32 の行の関数（Linear / Random） */
-#define A_N2X_R 0x4d01f0u
+#define A_ASPECT 0x1d8e748u         /* Scaler_Aspect[]（拡大前の行ごとの出力の行数） */
+#define A_SRCCACHE 0x1da5878u       /* scalerSourceCache */
 static int g_hires;
 typedef uint32_t (__cdecl *gstart_t)(uint8_t **, uint32_t *);
 typedef void (__cdecl *gend_t)(const uint16_t *);
@@ -40,6 +44,12 @@ typedef struct { int16_t x, y; uint16_t g; } vis_t;
 static vis_t g_vis[MAXVIS];
 static int g_nvis;
 static uint8_t g_rowc[MAXVIS][8];
+/* このコマの出力の形 */
+static int g_S;                              /* 倍率（2 / 3） */
+static int g_K;                              /* 12 ドットの字の 1 点の大きさ（2 倍で 1、3 倍で 2） */
+static int g_op;
+static int g_oy[SH + 1];                     /* 拡大前の行 y の出力の最初の行 */
+static int16_t g_srow[SH * 4];               /* 出力の行 → 拡大前の行 */
 #ifdef DK_TEST
 static int g_nohi;
 #endif
@@ -107,34 +117,59 @@ static void claim_at(int x, int y, const uint8_t *bm, uint8_t val, int only_free
             if ((bm[r] & (0x80 >> c)) && x + c >= 0 && y + r >= 0 && x + c < SW && y + r < SH &&
                 (!only_free || !g_claim[y + r][x + c])) g_claim[y + r][x + c] = val;
 }
-static __inline void put2(uint32_t *o, uint32_t pitch4, int x, int y, uint32_t v)
+/* 拡大前の点 (x, y) の出力の範囲を v で塗る */
+static void put_blk(uint32_t *o, uint32_t pitch4, int x, int y, uint32_t v)
 {
-    uint32_t *p = o + (2 * y) * pitch4 + 2 * x;
-    p[0] = v; p[1] = v; p[pitch4] = v; p[pitch4 + 1] = v;
+    int Y, X;
+    for (Y = g_oy[y]; Y < g_oy[y + 1]; Y++) {
+        uint32_t *p = o + Y * pitch4 + x * g_S;
+        for (X = 0; X < g_S; X++) p[X] = v;
+    }
 }
-/* 字の点 (x, y) の下の地の色: 同じ行の近い点、無ければ上下の点（どれも字の点でないもの） */
-static int find_bg(int x, int y, uint8_t *out)
+/* 拡大前の点 (sx, sy) の出力を (x, y) の出力へ写す（走査線の模様ごと） */
+static void copy_blk(uint32_t *o, uint32_t pitch4, int x, int y, int sx, int sy)
+{
+    int n = g_oy[y + 1] - g_oy[y], m = g_oy[sy + 1] - g_oy[sy], k;
+    for (k = 0; k < n; k++) {
+        const uint32_t *s = o + (g_oy[sy] + (k < m ? k : m - 1)) * pitch4 + sx * g_S;
+        memcpy(o + (g_oy[y] + k) * pitch4 + x * g_S, s, 4 * g_S);
+    }
+}
+/* 字の点 (x, y) の下の地の点: 同じ行の近い点、無ければ上下の点（どれも字の点でないもの） */
+static int find_bg(int x, int y, int *bx, int *by)
 {
     int d;
     for (d = 1; d <= 8; d++) {
-        if (x - d >= 0 && !g_claim[y][x - d]) { *out = g_F[y][x - d]; return 1; }
-        if (x + d < SW && !g_claim[y][x + d]) { *out = g_F[y][x + d]; return 1; }
+        if (x - d >= 0 && !g_claim[y][x - d]) { *bx = x - d; *by = y; return 1; }
+        if (x + d < SW && !g_claim[y][x + d]) { *bx = x + d; *by = y; return 1; }
     }
     for (d = 1; d <= 3; d++) {
-        if (y - d >= 0 && !g_claim[y - d][x]) { *out = g_F[y - d][x]; return 1; }
-        if (y + d < SH && !g_claim[y + d][x]) { *out = g_F[y + d][x]; return 1; }
+        if (y - d >= 0 && !g_claim[y - d][x]) { *bx = x; *by = y - d; return 1; }
+        if (y + d < SH && !g_claim[y + d][x]) { *bx = x; *by = y + d; return 1; }
     }
     return 0;
+}
+static void erase_px(uint32_t *o, uint32_t pitch4, int x, int y)
+{
+    int bx, by, dx, dy;
+    if (!find_bg(x, y, &bx, &by)) return;
+    if (g_op >= 7) { copy_blk(o, pitch4, x, y, bx, by); return; }
+    put_blk(o, pitch4, x, y, g_lut[g_F[by][bx]]);
+    if (g_op == 0) return;
+    /* なめらかにする拡大では周りの点にも字の色が混ざるので、周りの点も元の色で塗り直す */
+    for (dy = -1; dy <= 1; dy++)
+        for (dx = -1; dx <= 1; dx++) {
+            int X = x + dx, Y = y + dy;
+            if (X < 0 || Y < 0 || X >= SW || Y >= SH || g_claim[Y][X]) continue;
+            put_blk(o, pitch4, X, Y, g_lut[g_F[Y][X]]);
+        }
 }
 static void erase_at(uint32_t *o, uint32_t pitch4, int x, int y, const uint8_t *bm)
 {
     int r, c;
     for (r = 0; r < 8; r++)
         for (c = 0; c < 8; c++)
-            if ((bm[r] & (0x80 >> c)) && x + c >= 0 && y + r >= 0 && x + c < SW && y + r < SH) {
-                uint8_t bg;
-                if (find_bg(x + c, y + r, &bg)) put2(o, pitch4, x + c, y + r, g_lut[bg]);
-            }
+            if ((bm[r] & (0x80 >> c)) && x + c >= 0 && y + r >= 0 && x + c < SW && y + r < SH) erase_px(o, pitch4, x + c, y + r);
 }
 static void row_colours(int x, int y, const uint8_t *bm, uint8_t *rowc)
 {
@@ -151,24 +186,101 @@ static void row_colours(int x, int y, const uint8_t *bm, uint8_t *rowc)
         }
     }
 }
-/* 12 ドットの字の、8 ドットの枠（出力で 16 ドット）の中での位置 */
-#define OX12 2
-#define OY12 2
-/* 12 ドットの字を出力の (ox, oy) に描く。色は行ごと（rowc は拡大前の 8 行の色、NULL なら col 1 色） */
-static void draw12(uint32_t *o, uint32_t pitch4, int ox, int oy, const uint8_t *h, const uint8_t *rowc, uint8_t col)
+/* 走査線の模様がある拡大（tv / rgb / scan）: 出力の行ごとの模様（出力の値 / 色の値、256 = そのまま）を、
+ * 字を消したり描いたりする前に、同じ行の明るい地の点（字の点でない点）から求めておく */
+static uint16_t g_scanpat[SH * 4][3][3];         /* [出力の行][横の位置 % S][色の成分] */
+static void learn_patterns(const uint32_t *o, uint32_t pitch4)
 {
-    int R, X;
+    int yy, H = g_oy[SH];
+    for (yy = 0; yy < H; yy++) {
+        int sy = g_srow[yy], x, bx = -1, bv = 47, dx, ch;
+        for (x = 0; x < SW; x++) {      /* いちばん明るい成分が大きい点 */
+            uint32_t c;
+            int m;
+            if (g_claim[sy][x]) continue;
+            c = g_lut[g_F[sy][x]];
+            m = (int)(c & 0xff);
+            if ((int)((c >> 8) & 0xff) > m) m = (int)((c >> 8) & 0xff);
+            if ((int)((c >> 16) & 0xff) > m) m = (int)((c >> 16) & 0xff);
+            if (m > bv) { bv = m; bx = x; if (m >= 160) break; }
+        }
+        for (dx = 0; dx < g_S; dx++) {
+            uint32_t c = bx >= 0 ? g_lut[g_F[sy][bx]] : 0, v = bx >= 0 ? o[yy * pitch4 + bx * g_S + dx] : 0;
+            int best = -1, bc = 0, r[3];
+            for (ch = 0; ch < 3; ch++) {
+                int cc = (c >> (8 * ch)) & 0xff, vv = (v >> (8 * ch)) & 0xff;
+                r[ch] = cc >= 24 ? vv * 256 / cc : -1;
+                if (cc > bc) { bc = cc; best = ch; }
+            }
+            for (ch = 0; ch < 3; ch++) {
+                if (r[ch] < 0) r[ch] = best >= 0 && r[best] >= 0 ? r[best] : 256;
+                g_scanpat[yy][dx][ch] = (uint16_t)(r[ch] > 512 ? 512 : r[ch] < 160 ? 160 : r[ch]);   /* 暗い走査線でも字が読めるように 6 割より暗くしない */
+            }
+        }
+    }
+}
+static __inline uint32_t apply_pattern(uint32_t c, int yy, int dx)
+{
+    uint32_t out = c & 0xff000000u;
+    int ch;
+    for (ch = 0; ch < 3; ch++) {
+        int v = (int)((c >> (8 * ch)) & 0xff) * g_scanpat[yy][dx][ch] / 256;
+        out |= (uint32_t)(v > 255 ? 255 : v) << (8 * ch);
+    }
+    return out;
+}
+/* 12 ドットの字を、拡大前の (x, y) にある 8 ドットの枠の真ん中に描く（dx, dy = 出力の点でずらす）。
+ * 色は行ごと（rowc は拡大前の 8 行の色、NULL なら col 1 色） */
+static void draw12(uint32_t *o, uint32_t pitch4, int x, int y, int dx, int dy, const uint8_t *h, const uint8_t *rowc, uint8_t col)
+{
+    int K = g_K, R, X, a, b, y8 = y + 8 > SH ? SH : y + 8;
+    int ox = x * g_S + (8 * g_S - 12 * K) / 2 + dx;
+    int oy = g_oy[y] + (g_oy[y8] - g_oy[y] - 12 * K) / 2 + dy;
+    int W = SW * g_S, H = g_oy[SH];
+    if (g_op >= 7) {     /* 模様を写す: 1 点ずつ */
+        for (R = 0; R < 12; R++) {
+            uint16_t bits = ((const uint16_t*)h)[R];
+            uint32_t cv;
+            int gr = (R * 8 + 4) / 12;
+            if (!bits) continue;
+            if (gr > 7) gr = 7;
+            cv = g_lut[rowc ? rowc[gr] : col];
+            for (b = 0; b < K; b++) {
+                int yy = oy + R * K + b;
+                uint32_t *line;
+                if (yy < 0 || yy >= H) continue;
+                line = o + yy * pitch4;
+                for (X = 0; X < 12; X++) {
+                    if (!(bits & (0x8000 >> X))) continue;
+                    for (a = 0; a < K; a++) {
+                        int xx = ox + X * K + a;
+                        if (xx >= 0 && xx < W) line[xx] = apply_pattern(cv, yy, xx % g_S);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (R = 0; R < 12; R++) {
-        int yy = oy + R, gr = (OY12 + R) / 2;
         uint16_t bits = ((const uint16_t*)h)[R];
-        uint32_t cv, *line;
-        if (!bits || yy < 0) continue;
-        if (yy >= 2 * SH) break;
+        uint32_t cv;
+        int gr = (R * 8 + 4) / 12;
+        if (!bits) continue;
         if (gr > 7) gr = 7;
         cv = g_lut[rowc ? rowc[gr] : col];
-        line = o + yy * pitch4;
-        for (X = 0; X < 12; X++)
-            if ((bits & (0x8000 >> X)) && ox + X >= 0 && ox + X < 2 * SW) line[ox + X] = cv;
+        for (X = 0; X < 12; X++) {
+            if (!(bits & (0x8000 >> X))) continue;
+            for (b = 0; b < K; b++) {
+                int yy = oy + R * K + b;
+                uint32_t *line;
+                if (yy < 0 || yy >= H) continue;
+                line = o + yy * pitch4;
+                for (a = 0; a < K; a++) {
+                    int xx = ox + X * K + a;
+                    if (xx >= 0 && xx < W) line[xx] = cv;
+                }
+            }
+        }
     }
 }
 /* 影・縁取り: 同じ字が 1 点ずれた所（8 方向）にも描かれていて、上の字に隠れていない点が 1 色なら、その字の影 */
@@ -237,6 +349,7 @@ static void hires_frame(uint32_t *o, uint32_t pitch4)
         claim_at(g->x + g_sh[i].dx, g->y + g_sh[i].dy, glyph_bm(g->g), 2, 1);
     }
     for (i = 0; i < g_nvis; i++) row_colours(g_vis[i].x, g_vis[i].y, glyph_bm(g_vis[i].g), g_rowc[i]);
+    if (g_op >= 7 && g_nvis) learn_patterns(o, pitch4);
     /* 8 ドットの字を地の色で消す（12 ドットの字形があるものだけ） */
     for (i = 0; i < g_nvis; i++)
         if (glyph12(g_vis[i].g)) erase_at(o, pitch4, g_vis[i].x, g_vis[i].y, glyph_bm(g_vis[i].g));
@@ -244,17 +357,17 @@ static void hires_frame(uint32_t *o, uint32_t pitch4)
         const vis_t *g = &g_vis[g_sh[i].vi];
         if (glyph12(g->g)) erase_at(o, pitch4, g->x + g_sh[i].dx, g->y + g_sh[i].dy, glyph_bm(g->g));
     }
-    /* 12 ドットの字を描く（影、字の順）。縁取り（影が 3 つ以上）は 1 点、影は 2 点ずらす */
+    /* 12 ドットの字を描く（影、字の順）。縁取り（影が 3 つ以上）は字の 1 点分、影は 2 点分ずらす */
     for (i = 0; i < g_nsh; i++) {
         const vis_t *g = &g_vis[g_sh[i].vi];
         const uint8_t *h = glyph12(g->g);
-        int sc = g_nsh_of[g_sh[i].vi] >= 3 ? 1 : 2;
-        if (h) draw12(o, pitch4, 2 * g->x + OX12 + g_sh[i].dx * sc, 2 * g->y + OY12 + g_sh[i].dy * sc, h, NULL, g_sh[i].col);
+        int sc = g_nsh_of[g_sh[i].vi] >= 3 ? g_K : 2 * g_K;
+        if (h) draw12(o, pitch4, g->x, g->y, g_sh[i].dx * sc, g_sh[i].dy * sc, h, NULL, g_sh[i].col);
     }
     for (i = 0; i < g_nvis; i++) {
         const vis_t *g = &g_vis[i];
         const uint8_t *h = glyph12(g->g);
-        if (h) draw12(o, pitch4, 2 * g->x + OX12, 2 * g->y + OY12, h, g_rowc[i], 0);
+        if (h) draw12(o, pitch4, g->x, g->y, 0, 0, h, g_rowc[i], 0);
     }
     for (i = 0; i < g_nsh; i++) {
         const vis_t *g = &g_vis[g_sh[i].vi];
@@ -268,28 +381,50 @@ static uint32_t __cdecl my_gstart(uint8_t **pix, uint32_t *pitch)
     if (r & 0xff) { g_fbuf = *pix; g_fpitch = *pitch; } else g_fbuf = NULL;
     return r;
 }
+/* このコマの出力の形を調べる。描き直せる形なら 1 */
+static int frame_shape(const uint16_t *changed)
+{
+    const uint8_t *asp = (const uint8_t*)(uintptr_t)A_ASPECT;
+    int S = (int)*(const uint32_t*)(uintptr_t)A_SIZE, op = (int)*(const uint32_t*)(uintptr_t)A_OP, y;
+    if (!changed || !g_fbuf || (g_fpitch & 3)) return 0;
+    if (*(const uint32_t*)(uintptr_t)A_INMODE != 0 || *(const uint32_t*)(uintptr_t)A_OUTMODE != 3 ||
+        *(const uint32_t*)(uintptr_t)A_CACHEPITCH != SW) return 0;
+    if (S < 2 || S > 3 || op < 0 || op > 9 || g_fpitch < (uint32_t)(SW * S * 4)) return 0;
+    if (asp[0] == 0) asp++;      /* なめらかにする拡大（advmame / hq / sai など）では表が 1 つ後ろにずれている */
+    g_oy[0] = 0;
+    for (y = 0; y < SH; y++) {
+        if (asp[y] < S || asp[y] > S + 2) return 0;
+        g_oy[y + 1] = g_oy[y] + asp[y];
+    }
+    if (changed[0] != 0 || changed[1] != g_oy[SH]) return 0;
+    for (y = 0; y < SH; y++) {
+        int k;
+        for (k = g_oy[y]; k < g_oy[y + 1]; k++) g_srow[k] = (int16_t)y;
+    }
+    g_S = S;
+    g_K = S * 8 / 12;
+    g_op = op;
+    return 1;
+}
 static void __cdecl my_gend(const uint16_t *changed)
 {
-    int ok = changed && g_fbuf && changed[0] == 0 && changed[1] == 2 * SH && g_fpitch >= 2 * SW * 4 && !(g_fpitch & 3) &&
-             *(const uint32_t*)(uintptr_t)A_INMODE == 0 && *(const uint32_t*)(uintptr_t)A_CACHEPITCH == SW;
-    if (ok) {
-        uint32_t lh = *(const uint32_t*)(uintptr_t)A_LINEHANDLER;
-        ok = lh == A_N2X_L || lh == A_N2X_R;
-    }
+    int ok = frame_shape(changed);
 #ifdef DK_TEST
     if (g_nohi) ok = 0;
 #endif
     if (ok) hires_frame((uint32_t*)g_fbuf, g_fpitch / 4);
 #ifdef DK_TEST
-    {   /* tools/win.py glshot: dump.req があれば出力の画面（640x400、32 ビット）を out.bin に書く */
+    {   /* tools/win.py glshot: dump.req があれば出力の画面（32 ビット）を out.bin に書く（先頭に幅と高さ） */
         char rq[MAX_PATH], ob[MAX_PATH];
         FILE *f;
         wsprintfA(rq, "%s\\dump.req", g_dir);
-        if (g_fbuf && g_fpitch >= 2560 && GetFileAttributesA(rq) != INVALID_FILE_ATTRIBUTES) {
+        if (ok && GetFileAttributesA(rq) != INVALID_FILE_ATTRIBUTES) {
             wsprintfA(ob, "%s\\out.bin", g_dir);
             if ((f = fopen(ob, "wb")) != NULL) {
-                int yy;
-                for (yy = 0; yy < 400; yy++) fwrite(g_fbuf + yy * g_fpitch, 4, 640, f);
+                int yy, wh[2];
+                wh[0] = SW * g_S; wh[1] = g_oy[SH];
+                fwrite(wh, 4, 2, f);
+                for (yy = 0; yy < wh[1]; yy++) fwrite(g_fbuf + yy * g_fpitch, 4, wh[0], f);
                 fclose(f);
             }
             DeleteFileA(rq);
@@ -297,10 +432,18 @@ static void __cdecl my_gend(const uint16_t *changed)
     }
     {
         static int nf;
-        if ((nf++ % 700) == 0) dbg("frame %d: changed %d,%d buf %p pitch %u inmode %u cpitch %u lh %08x act %d vis %d sh %d\n", nf,
-                                    changed ? changed[0] : -1, changed ? changed[1] : -1, g_fbuf, g_fpitch,
-                                    *(const uint32_t*)(uintptr_t)A_INMODE, *(const uint32_t*)(uintptr_t)A_CACHEPITCH,
-                                    *(const uint32_t*)(uintptr_t)A_LINEHANDLER, g_nact, g_nvis, g_nsh);
+        if ((nf++ % 700) == 0) dbg("frame %d: ok %d changed %d,%d pitch %u size %u op %u in %u out %u cpitch %u asp0 %u act %d vis %d sh %d\n", nf, ok,
+                                    changed ? changed[0] : -1, changed ? changed[1] : -1, g_fpitch,
+                                    *(const uint32_t*)(uintptr_t)A_SIZE, *(const uint32_t*)(uintptr_t)A_OP,
+                                    *(const uint32_t*)(uintptr_t)A_INMODE, *(const uint32_t*)(uintptr_t)A_OUTMODE,
+                                    *(const uint32_t*)(uintptr_t)A_CACHEPITCH, *(const uint8_t*)(uintptr_t)A_ASPECT, g_nact, g_nvis, g_nsh);
+        if (nf == 701) {
+            const uint8_t *as = (const uint8_t*)(uintptr_t)A_ASPECT;
+            char b[2048];
+            int k, n = 0, sum = 0;
+            for (k = 0; k < 720; k++) { if (k < 220) n += wsprintfA(b + n, "%d", as[k]); sum += as[k]; }
+            dbg("aspect %s sum %d\n", b, sum);
+        }
     }
 #endif
     g_fbuf = NULL;
@@ -337,15 +480,19 @@ static int redirect_calls(uint32_t target, const void *fn)
 static void hires_init(void)
 {
     static const uint8_t PS[] = {0x80, 0x3d, 0xb1, 0x5a, 0x2a, 0x02, 0x00}, PE[] = {0x80, 0x3d, 0xb2, 0x5a, 0x2a, 0x02, 0x00};
-    int a, b;
+    /* RENDER の中で、ここで使う番地を読み書きしているところ（番地が合っているかの確かめ） */
+    static const struct { uint32_t at, v; } REF[] = {
+        {0x4c8970u, A_CLRCACHE}, {0x4c8830u, A_ASPECT}, {0x4c8986u, A_SRCCACHE}, {0x4c8ceau, A_OP}, {0x4c8cc9u, A_SIZE},
+        {0x4c8fc8u, A_OUTMODE}, {0x4c8823u, A_CACHEPITCH}, {0x4c87a0u, A_LUT - 0x400},
+    };
+    int a, b, i;
     if (!g_hi) return;
-    static const char N2X[] = "Normal2x";
-    if (memcmp((const void*)(uintptr_t)A_GSTART, PS, sizeof PS) || memcmp((const void*)(uintptr_t)A_GEND, PE, sizeof PE) ||
-        memcmp(*(const char *const *)(uintptr_t)0x5fd1d8u, N2X, sizeof N2X) ||               /* 拡大の表の Normal2x */
-        ((const uint32_t*)(uintptr_t)0x5fd1e8u)[3] != A_N2X_L || ((const uint32_t*)(uintptr_t)0x5fd238u)[3] != A_N2X_R) {
+    if (memcmp((const void*)(uintptr_t)A_GSTART, PS, sizeof PS) || memcmp((const void*)(uintptr_t)A_GEND, PE, sizeof PE)) {
         dbg("hires: prologue mismatch\n");
         return;
     }
+    for (i = 0; i < (int)(sizeof REF / sizeof REF[0]); i++)
+        if (*(const uint32_t*)(uintptr_t)REF[i].at != REF[i].v) { dbg("hires: ref %d mismatch\n", i); return; }
     real_gstart = (gstart_t)(uintptr_t)A_GSTART;
     real_gend = (gend_t)(uintptr_t)A_GEND;
     a = redirect_calls(A_GSTART, (const void*)my_gstart);
