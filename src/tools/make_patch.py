@@ -1,5 +1,5 @@
 # 訳と字形をまとめて build/patch.bin を作る（DLL のリソースになる）
-#   'G' 字形（美咲 8x8）  'T' 完全一致の訳  'C' 前の行つきの訳（メッセージ欄の続きの行）  'P' %s/%d の雛形
+#   'G' 字形（美咲 8x8）  'H' 12 ドットの字形（東雲 12）  'T' 完全一致の訳  'C' 前の行つきの訳（メッセージ欄の続きの行）  'P' %s/%d の雛形
 # 日本語はゲームの文字列の中で 2 バイト（0x80|g>>7, 0x80|g&0x7f、g = 字形の番号）で表す。半角はそのまま。
 import os, sys, json, struct, re, glob, zlib
 sys.path.insert(0, os.path.dirname(__file__))
@@ -31,6 +31,21 @@ def bdf(path):
         elif rows is not None:
             rows.append(t[0])
     return g
+
+
+# 東雲 12（JIS の符号）: {文字: 12 行（各 12 ビット、左詰め 16 ビット）}
+ALIAS12 = {'～': ('〜',), '－': ('−',), '—': ('―',), '‖': ('∥',), '¢': ('￠',), '£': ('￡',), '¬': ('￢',)}
+def shnm12(path):
+    f, cur, rows = {}, None, None
+    for line in open(path, encoding='latin1'):
+        if line.startswith('ENCODING'): cur = int(line.split()[1])
+        elif line.startswith('BITMAP'): rows = []
+        elif line.startswith('ENDCHAR'):
+            try: f[bytes([(cur >> 8) | 0x80, (cur & 0xff) | 0x80]).decode('euc_jp')] = (rows + [0] * 12)[:12]
+            except Exception: pass
+            rows = None
+        elif rows is not None: rows.append(int(line.strip(), 16))
+    return f
 
 
 def fnv64(b):
@@ -303,8 +318,17 @@ def main():
             if len(x) > 0x320 and not (d == '0' and k == 92): over.append(('x%s_%02d' % (d, k), 'entry > 800 bytes'))
         xb += bytes([int(d)]) + struct.pack('<I', len(f)) + f
         open(T('build', 'xt%s.bin' % d), 'wb').write(f) if os.path.isdir(T('build')) else None
-    body = sect('G', gb) + sect('T', tb) + sect('C', cb) + sect('P', pb) + sect('X', xb)
-    blob = b'DKJ1' + struct.pack('<I', 5) + body
+    # 12 ドット（東雲 12）: 字形の番号の順に {u16 有無, u16 行[12]}（DOSBox の 2 倍の画面に描き直す）
+    f12 = shnm12(T('font', 'shnmk12.bdf'))
+    hb = struct.pack('<I', len(chars))
+    no12 = []
+    for c in chars:
+        rows = next((f12[a] for a in (c,) + ALIAS12.get(c, ()) if a in f12), None)
+        if rows is None: no12.append(c); hb += bytes(26)
+        else: hb += struct.pack('<13H', 1, *rows)
+    if no12: print('no 12px glyph:', ''.join(no12))
+    body = sect('G', gb) + sect('T', tb) + sect('C', cb) + sect('P', pb) + sect('X', xb) + sect('H', hb)
+    blob = b'DKJ1' + struct.pack('<I', 6) + body
     os.makedirs(T('build'), exist_ok=True)
     open(T('build', 'patch.bin'), 'wb').write(blob)
     long_exe = [(en, j) for en, j in exact.items() if len(enc(j)) > 39]

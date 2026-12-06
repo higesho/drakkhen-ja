@@ -2,6 +2,7 @@
  * ドラッケン 日本語化パッチ（実行時部分）
  * Steam 版に付いている DOSBox（SVN 2015 年版）に winmm.dll の代理として読み込まれる。ゲームのファイルは書き換えない。
  * ゲームがフォント（quete.fnt）を開いたとき、メモリ上のゲームのコードにコールバックを差し込む。
+ * 日本語の字はゲームの画面には美咲 8 ドットで描き、DOSBox が 2 倍に拡大した画面に東雲 12 ドットで描き直す（hires.inc）。
  */
 #include <windows.h>
 #include <stdio.h>
@@ -130,6 +131,7 @@ static uint16_t arg(int k) { return rw(SEGP(S_SS) + (uint16_t)(R_SP + 4 + k * 2)
 /* ------------------------------------------------ パッチデータ（リソース IDR_PATCH、tools/make_patch.py が作る）
  * 'DKJ1', 節の数, 節 {u8 種類, u32 長さ, 中身}
  *  'G' 字形: u32 件数, {u16 符号, u8 禁則, u8 0, u8 字形[8]}
+ *  'H' 12 ドットの字形: u32 件数, {u16 有無, u16 行[12]}（'G' と同じ順）
  *  'T' 訳: u32 件数, {u64 英文の FNV, u16 長さ, 訳（ゲームの符号）}
  *  'C' 前の行つきの訳: u32 件数, {u64 前の行の FNV, u64 英文の FNV, u16 長さ, 訳}
  *  'P' 雛形: u32 件数, {u16 英の長さ, u16 訳の長さ, 英（%s %d）, 訳（\1 \2 \3 = 差し込み）}
@@ -137,6 +139,7 @@ static uint16_t arg(int k) { return rw(SEGP(S_SS) + (uint16_t)(R_SP + 4 + k * 2)
  */
 static const uint8_t *g_glyph;   /* 12 バイトずつ */
 static uint32_t g_nglyph;
+static const uint8_t *g_hi;
 typedef struct { uint64_t h; uint64_t pv; const uint8_t *j; uint16_t n; } tr_t;
 static tr_t *g_tr, *g_ctx;
 static uint32_t g_ntr, g_nctx;
@@ -195,6 +198,8 @@ static int load_blob(HMODULE self)
                 q += 4 + g_pat[k].enn + g_pat[k].jn;
             }
             g_npat = n;
+        } else if (t == 'H') {      /* 12 ドットの字形（字形の番号の順） */
+            g_hi = q;
         } else if (t == 'X') {      /* 吹き出しのファイル（0/1/2.?XT）の日本語版: {u8 番号, u32 長さ, 中身} */
             for (k = 0; k < n && q + 5 <= qe; k++) {
                 uint8_t d = q[0];
@@ -207,6 +212,8 @@ static int load_blob(HMODULE self)
     }
     return g_glyph && g_tr;
 }
+#include "hires.inc"
+
 static const tr_t *find_tr(const tr_t *a, uint32_t n, uint64_t pv, uint64_t h)
 {
     tr_t key;
@@ -341,6 +348,8 @@ static int draw_str(uint32_t fn, uint16_t dseg, int x, int y, const uint8_t *s, 
             uint32_t g = ((uint32_t)(c & 0x7f) << 7) | (s[i + 1] & 0x7f);
             if (g < g_nglyph) {
                 const uint8_t *bits = g_glyph + g * 12 + 4;
+                uint32_t off = (uint32_t)rw(ss + (uint32_t)(y * 2)) + x;
+                rec_add((int)(off % SW), (int)(off / SW), g);
                 for (r = 0; r < 8; r++) {
                     uint32_t row = dst + rw(ss + (uint32_t)((y + r) * 2)) + x;
                     for (k = 0; k < 8; k++) if (bits[r] & (0x80 >> k)) wb(row + k, color);
@@ -564,6 +573,10 @@ static void init(HMODULE self)
     if (!verify_dosbox()) { dbg("unknown DOSBox build\n"); return; }
     if (!load_blob(self)) { dbg("no patch data\n"); return; }
     g_enabled = 1;
+#ifdef DK_TEST
+    g_nohi = GetEnvironmentVariableA("DK_NOHI", v, sizeof v) > 0;
+#endif
+    hires_init();
     CreateThread(NULL, 0, watch_thread, NULL, 0, NULL);
     dbg("Drakkhen JP patch loaded\n");
 }

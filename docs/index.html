@@ -21,7 +21,7 @@
 <p class="sub">Drakkhen</p>
 <h1>ドラッケン 日本語化パッチ</h1>
 <p class="tag">「Drakkhen」の Steam 版を日本語で遊べるようにする、非公式のファンメイド日本語化パッチです。
-キャラクター作成の画面、能力や持ち物の表示、メッセージ欄の会話や語り、島で出会う人々の言葉、宮殿で見つかる手紙、ゲームオーバーの文、記録・読み込みや音量のメニューまで、ゲームの中の文章を日本語にしています。
+キャラクター作成の画面、能力や持ち物の表示、メッセージ欄の会話や語り、島で出会う人々の言葉、宮殿で見つかる手紙、ゲームオーバーの文、記録・読み込みや音量のメニューまで、ゲームの中の文章を日本語にしています。日本語の字は 12 ドットの東雲フォントで表示します。
 ゲームのフォルダにファイルをひとつ置くだけで日本語になり、消せば英語に戻ります。</p>
 <p><a class="dl" href="https://github.com/higesho/drakkhen-ja/releases/latest">ダウンロード（GitHub）</a> <a href="https://store.steampowered.com/app/781220/">Steam のストアページ</a></p>
 </section>
@@ -36,10 +36,10 @@
 <h2>画面</h2>
 <div class="shots">
   <figure><img src="img/title.png" alt="タイトル画面" loading="lazy"><figcaption>タイトル</figcaption></figure>
-  <figure><img src="img/create.png" alt="キャラクター作成の最後の画面" loading="lazy"><figcaption>キャラクター作成</figcaption></figure>
-  <figure><img src="img/field.png" alt="草原で怪物に出会い、仲間が挨拶したところ" loading="lazy"><figcaption>島の草原</figcaption></figure>
+  <figure><img src="img/create.png" alt="キャラクター作成の画面" loading="lazy"><figcaption>キャラクター作成</figcaption></figure>
+  <figure><img src="img/field.png" alt="草原で襲われ、メッセージ欄に受けた傷が出ているところ" loading="lazy"><figcaption>島の草原</figcaption></figure>
   <figure><img src="img/status.png" alt="仲間の能力と持ち物の画面" loading="lazy"><figcaption>仲間の情報</figcaption></figure>
-  <figure><img src="img/menu.png" alt="記録・読み込みのメニュー" loading="lazy"><figcaption>記録・読み込み</figcaption></figure>
+  <figure><img src="img/menu.png" alt="メッセージ欄の記録・読み込みのメニュー" loading="lazy"><figcaption>記録・読み込み</figcaption></figure>
   <figure><img src="img/bubble.png" alt="一行が全滅したときの文" loading="lazy"><figcaption>ゲームオーバー</figcaption></figure>
 </div>
 
@@ -63,12 +63,14 @@
 <li>最初の起動メニュー（画面の種類の選択、Main Menu）は英語のままです。F1 = キャラクター作成、F2 = ゲーム、F3 = 画面の種類の選択、F4 = ジョイスティックの調整、F5 = DOS に戻る です。</li>
 <li>遊んでいる途中で「DRAKKHEN 合言葉」（行・語）を聞かれたら、英字を 5 文字打ってください。Steam 版はどんな答えでも通ります。</li>
 <li>キーの割り当ては英語版と同じです（Y / N、F1〜F3、ESC など）。F5〜F8 で仲間 1〜4 人目の情報、F9 で音楽と効果音の切り替えです。</li>
+<li>日本語の字は、DOSBox が 2 倍に拡大した画面に 12 ドットで描き直しています。Steam 版のままの設定（<code>dosbox.conf</code> の <code>scaler=normal2x</code>、<code>output=openglnb</code>）で働きます。拡大の設定を変えたとき（normal3x や hq2x など。<code>output=surface</code> と <code>aspect=true</code> の組み合わせも）は、8 ドットの字（美咲フォント）で表示します。</li>
 <li>スタッフクレジットの人名と、絵として描かれた文字は英語のままです。</li>
 <li>確認した版は Steam 版（DOSBox SVN 2015-09 同梱）です。中の DOSBox が違うときは、何もせずに英語のまま動きます。</li>
 </ul>
 
 <h2>更新履歴</h2>
 <ul>
+<li>v1.1（2026-12-06）… 日本語の字を 12 ドットの東雲フォントで表示するようにしました（ゲームの画面にはこれまでどおり 8 ドットで書き、拡大した画面で 12 ドットに置き換えるので、字の並びは変わりません）。仲間の情報の画面で「経験」の字が数字と重なっていたので、英語版と同じ「XP」にしました。</li>
 <li>v1.0（2026-12-05）… 最初の公開。</li>
 </ul>
 
@@ -83,7 +85,7 @@
 
 <h2>クレジット</h2>
 <ul>
-<li>日本語の文字は、美咲フォント（Copyright(C) 2002-2021 Num Kadoma）の美咲ゴシック第2を <code>winmm.dll</code> に入れて使っています。ライセンスは zip の中の <code>misaki_LICENSE.txt</code> をご覧ください。</li>
+<li>日本語の文字は、東雲フォント 12 ドット（古川泰之 / efont、パブリックドメイン）と、美咲フォント（Copyright(C) 2002-2021 Num Kadoma）の美咲ゴシック第2を <code>winmm.dll</code> に入れて使っています。美咲フォントのライセンスは zip の中の <code>misaki_LICENSE.txt</code> をご覧ください。</li>
 <li>このパッチの使用は自己責任でお願いします。</li>
 <li>配布物には原作のプログラムやデータは入っていません。</li>
 </ul>
